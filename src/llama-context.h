@@ -124,6 +124,10 @@ struct llama_context {
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
+    void rocket_configure(const llama_rocket_config & cfg, int32_t prompt_tokens);
+    int32_t rocket_compress_prefill();
+    llama_rocket_state_info rocket_get_state() const;
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);

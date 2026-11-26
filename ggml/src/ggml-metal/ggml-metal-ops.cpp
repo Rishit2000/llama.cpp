@@ -3230,8 +3230,38 @@ static size_t ggml_metal_op_flash_attn_ext_kv_f16_k_size(const ggml_tensor * op)
     return GGML_PAD(sizeof(ggml_fp16_t)*(size_t) ne10*ne11*ne12*ne13, 16);
 }
 
+static int32_t ggml_metal_op_flash_attn_ext_rocket_mode(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    int32_t mode = 0;
+    memcpy(&mode, ((const int32_t *) op->op_params) + 5, sizeof(mode));
+    return mode;
+}
+
+static int32_t ggml_metal_rocket_map_kv_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F16:  return GGML_METAL_ROCKET_KV_F16;
+        case GGML_TYPE_F32:  return GGML_METAL_ROCKET_KV_F32;
+        case GGML_TYPE_Q8_0: return GGML_METAL_ROCKET_KV_Q8_0;
+        case GGML_TYPE_Q4_0: return GGML_METAL_ROCKET_KV_Q4_0;
+        case GGML_TYPE_BF16: return GGML_METAL_ROCKET_KV_BF16;
+        default:             return -1;
+    }
+}
+
+static ggml_metal_pipeline_with_params ggml_metal_get_rocket_pipeline(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (ggml_metal_op_flash_attn_ext_rocket_mode(op) == -1) {
+        return 0;
+    }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
@@ -3291,6 +3321,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (ggml_metal_op_flash_attn_ext_rocket_mode(op) == -1) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
   //GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
   //GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -3330,6 +3364,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (ggml_metal_op_flash_attn_ext_rocket_mode(op) == -1) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
   //GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -3359,6 +3397,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (ggml_metal_op_flash_attn_ext_rocket_mode(op) == -1) {
+        return 0;
+    }
+
     // note: always reserve the temp buffer to avoid graph reallocations
     //if (!ggml_metal_op_flash_attn_ext_use_kv_f16(op)) {
     //    return 0;
@@ -3383,6 +3425,36 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 // padded with -1 up to a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const int32_t rocket_mode = ggml_metal_op_flash_attn_ext_rocket_mode(op);
+    if (rocket_mode == -1) {
+        GGML_TENSOR_LOCALS(int32_t, ne0, op->src[0], ne);
+        GGML_TENSOR_LOCALS(int32_t, ne1, op->src[1], ne);
+        GGML_TENSOR_LOCALS(int32_t, ne2, op->src[2], ne);
+        int32_t prompt_budget = ne11;
+        memcpy(&prompt_budget, ((const int32_t *) op->op_params) + 7, sizeof(int32_t));
+        const int32_t obs_w      = std::min<int32_t>(ne01, ne11);
+        const int32_t final_kept = std::min<int32_t>(ne11, std::max<int32_t>(obs_w, prompt_budget));
+        const size_t  hr_k       = ggml_row_size(op->src[1]->type, ne10);
+        const size_t  hr_v       = ggml_row_size(op->src[2]->type, ne20);
+        const size_t comp_k_bytes = GGML_PAD((size_t)ne12 * final_kept * hr_k,       16);
+        const size_t comp_v_bytes = GGML_PAD((size_t)ne12 * final_kept * hr_v,       16);
+        const size_t raw_bytes    = GGML_PAD(sizeof(uint32_t) * (size_t)ne12 * ne11, 16);
+        const size_t pooled_bytes = GGML_PAD(sizeof(uint32_t) * (size_t)ne12 * ne11, 16);
+        const size_t kept_bytes   = GGML_PAD(sizeof(int32_t)  * (size_t)ne12 * ne11, 16);
+        return comp_k_bytes + comp_v_bytes + raw_bytes + pooled_bytes + kept_bytes;
+    }
+
+    if (rocket_mode > 0 && op->src[0]->ne[1] == 1 && op->src[5] && op->src[6]) {
+        GGML_TENSOR_LOCALS(int32_t, ne0, op->src[0], ne);
+        GGML_TENSOR_LOCALS(int32_t, ne1, op->src[1], ne);
+        const int n_kv_max_padded = GGML_PAD(rocket_mode, OP_FLASH_ATTN_EXT_VEC_NCPSG);
+        const int G = std::min<int32_t>(16, std::max<int32_t>(1, ne02 / ne12));
+        const int32_t max_chunks = (int32_t) op->src[5]->ne[0];
+        const size_t idx_bytes     = GGML_PAD(sizeof(int32_t) * (size_t)n_kv_max_padded * ne12 * ne01 * ne03, 16);
+        const size_t scratch_bytes = GGML_PAD(sizeof(float)   * (size_t)ne03 * ne12 * (G + 1) * max_chunks,   16);
+        return idx_bytes + scratch_bytes;
+    }
 
     GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
 
@@ -3475,7 +3547,131 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
 
     // sparse path: gather the finite mask entries into index lists and run the vec kernels over them
-    const int n_kv_max_sparse = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
+    const int32_t rocket_mode = ggml_metal_op_flash_attn_ext_rocket_mode(op);
+    if (rocket_mode == -1) {
+        GGML_ASSERT(op->src[5] != NULL);
+        const int32_t kv_type_id = ggml_metal_rocket_map_kv_type(op->src[1]->type);
+        GGML_ASSERT(kv_type_id >= 0);
+
+        int32_t chunk_size    = 1;
+        int32_t prompt_budget = ne11;
+        int32_t window_size   = 32;
+        int32_t kernel_size   = 63;
+        memcpy(&chunk_size,    ((const int32_t *) op->op_params) + 6, sizeof(int32_t));
+        memcpy(&prompt_budget, ((const int32_t *) op->op_params) + 7, sizeof(int32_t));
+        memcpy(&window_size,   ((const int32_t *) op->op_params) + 8, sizeof(int32_t));
+        memcpy(&kernel_size,   ((const int32_t *) op->op_params) + 9, sizeof(int32_t));
+
+        ggml_metal_buffer_id bid_kt     = ggml_metal_get_buffer_id(op->src[5]);
+        ggml_metal_buffer_id bid_comp_k = bid_dst;
+        bid_comp_k.offs += ggml_nbytes(op);
+
+        const int32_t obs_w      = std::min<int32_t>(ne01, ne11);
+        const int32_t non_obs_k  = std::max<int32_t>(0, ne11 - obs_w);
+        const int32_t final_kept = std::min<int32_t>(ne11, std::max<int32_t>(obs_w, prompt_budget));
+        const int32_t eff_c_size = std::max<int32_t>(1, chunk_size);
+        const int32_t num_chunks = (final_kept + eff_c_size - 1) / eff_c_size;
+
+        const size_t hr_k = ggml_row_size(op->src[1]->type, ne10);
+        const size_t hr_v = ggml_row_size(op->src[2]->type, ne20);
+        const size_t comp_k_bytes = GGML_PAD((size_t)ne12 * final_kept * hr_k,       16);
+        const size_t comp_v_bytes = GGML_PAD((size_t)ne12 * final_kept * hr_v,       16);
+        const size_t raw_bytes    = GGML_PAD(sizeof(uint32_t) * (size_t)ne12 * ne11, 16);
+        const size_t pooled_bytes = GGML_PAD(sizeof(uint32_t) * (size_t)ne12 * ne11, 16);
+
+        ggml_metal_buffer_id bid_comp_v = bid_comp_k; bid_comp_v.offs += comp_k_bytes;
+        ggml_metal_buffer_id bid_raw    = bid_comp_v; bid_raw.offs    += comp_v_bytes;
+        ggml_metal_buffer_id bid_pooled = bid_raw;    bid_pooled.offs += raw_bytes;
+        ggml_metal_buffer_id bid_kept   = bid_pooled; bid_kept.offs   += pooled_bytes;
+
+        ggml_metal_kargs_rocket_stage1 s1_args = {
+            /*.dk               =*/ ne00,
+            /*.dv               =*/ ne20,
+            /*.obs_w            =*/ ne01,
+            /*.n_tokens         =*/ ne11,
+            /*.n_head           =*/ ne02,
+            /*.n_head_kv        =*/ ne12,
+            /*.prompt_budget    =*/ prompt_budget,
+            /*.kernel_size      =*/ kernel_size,
+            /*.chunk_size       =*/ eff_c_size,
+            /*.max_chunks       =*/ (int32_t) op->src[5]->ne[0],
+            /*.kv_type          =*/ kv_type_id,
+            /*.scale            =*/ scale,
+            /*.nb01             =*/ nb01,
+            /*.nb02             =*/ nb02,
+            /*.nb11             =*/ nb11,
+            /*.nb12             =*/ nb12,
+            /*.nb21             =*/ nb21,
+            /*.nb22             =*/ nb22,
+            /*.head_row_bytes_k =*/ hr_k,
+            /*.head_row_bytes_v =*/ hr_v,
+        };
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        if (final_kept < ne11 && non_obs_k > 0 && obs_w > 0) {
+            auto p_zero    = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_zero");
+            auto p_score   = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_score");
+            auto p_msel    = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_maxpool_select");
+            auto p_gather  = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_gather");
+            auto p_sc_kt   = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_scatter_init_kt");
+
+            ggml_metal_encoder_set_pipeline(enc, p_zero);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_raw, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne12 * ne11 + 255)/256, 1, 1, 256, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, p_score);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_raw,  3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, obs_w, ne02, 1, 256, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, p_msel);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_raw,    1);
+            ggml_metal_encoder_set_buffer  (enc, bid_pooled, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_kept,   3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne12, 1, 1, 256, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, p_gather);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1,   1);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_kept,   3);
+            ggml_metal_encoder_set_buffer  (enc, bid_comp_k, 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_comp_v, 5);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (final_kept + 7)/8, ne12, 1, 256, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, p_sc_kt);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_comp_k, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_comp_v, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1,   3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2,   4);
+            ggml_metal_encoder_set_buffer  (enc, bid_kt,     5);
+            ggml_metal_encoder_dispatch_threadgroups(enc, num_chunks, ne12, 1, 128, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+        } else if (num_chunks > 0) {
+            auto p_init_kt = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage1_init_kt");
+            ggml_metal_encoder_set_pipeline(enc, p_init_kt);
+            ggml_metal_encoder_set_bytes   (enc, &s1_args, sizeof(s1_args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_kt,   2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, num_chunks, ne12, 1, 128, 1, 1);
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+
+        return 1;
+    }
+
+    const bool use_rocket_sparse = (rocket_mode > 0 && ne01 == 1 && op->src[5] != NULL && op->src[6] != NULL && ggml_metal_rocket_map_kv_type(op->src[1]->type) >= 0);
+    const int n_kv_max_sparse = use_rocket_sparse ? rocket_mode : ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
     const bool use_sparse = n_kv_max_sparse > 0;
     const int n_kv_max_padded = use_sparse ? GGML_PAD(n_kv_max_sparse, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
 
@@ -3863,33 +4059,91 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (use_sparse) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
-            GGML_ASSERT(ne30 == ne11);
+            if (use_rocket_sparse) {
+                int32_t rocket_chunk_size = 1;
+                int32_t rocket_r_dim      = ne00;
+                memcpy(&rocket_chunk_size, ((const int32_t *) op->op_params) + 6, sizeof(int32_t));
+                memcpy(&rocket_r_dim,      ((const int32_t *) op->op_params) + 7, sizeof(int32_t));
+                rocket_chunk_size = std::max<int32_t>(1, rocket_chunk_size);
+                rocket_r_dim      = std::max<int32_t>(1, std::min<int32_t>(ne00, rocket_r_dim));
 
-            ggml_metal_kargs_flash_attn_ext_vec_idx args0 = {
-                /*.ne30              =*/ ne30,
-                /*.ne31              =*/ ne31,
-                /*.ne32              =*/ ne32,
-                /*.ne33              =*/ ne33,
-                /*.nb31              =*/ nb31,
-                /*.nb32              =*/ nb32,
-                /*.nb33              =*/ nb33,
-                /*.n_kv_max          =*/ n_kv_max_sparse,
-                /*.n_kv_max_padded   =*/ n_kv_max_padded,
-            };
+                ggml_metal_buffer_id bid_kt     = ggml_metal_get_buffer_id(op->src[5]);
+                ggml_metal_buffer_id bid_k_idxs = ggml_metal_get_buffer_id(op->src[6]);
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+                const size_t idx_bytes = GGML_PAD(sizeof(int32_t) * (size_t)n_kv_max_padded * ne12 * ne01 * ne03, 16);
+                ggml_metal_buffer_id bid_rocket_scratch = bid_idx;
+                bid_rocket_scratch.offs += idx_bytes;
 
-            ggml_metal_encoder_set_pipeline(enc, pipeline0);
-            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+                ggml_metal_op_concurrency_reset(ctx);
 
-            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
-            nth = std::max(32, (nth/32)*32);
+                const int32_t max_chunks_s2 = (int32_t) op->src[5]->ne[0];
+                ggml_metal_kargs_rocket_stage2_select sel_args = {
+                    /*.dk              =*/ ne00,
+                    /*.n_head          =*/ ne02,
+                    /*.n_head_kv       =*/ ne12,
+                    /*.chunk_size      =*/ rocket_chunk_size,
+                    /*.max_chunks      =*/ max_chunks_s2,
+                    /*.r_dim           =*/ rocket_r_dim,
+                    /*.topk            =*/ n_kv_max_sparse,
+                    /*.n_kv_max_padded =*/ n_kv_max_padded,
+                    /*.kv_type         =*/ ggml_metal_rocket_map_kv_type(op->src[1]->type),
+                    /*.pad0            =*/ 0,
+                    /*.nb02            =*/ nb02,
+                    /*.nb03            =*/ nb03,
+                    /*.nb11            =*/ nb11,
+                    /*.nb12            =*/ nb12,
+                };
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+                auto p_scores = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage2_scores");
+                ggml_metal_encoder_set_pipeline(enc, p_scores);
+                ggml_metal_encoder_set_bytes   (enc, &sel_args, sizeof(sel_args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0,           1);
+                ggml_metal_encoder_set_buffer  (enc, bid_src1,           2);
+                ggml_metal_encoder_set_buffer  (enc, bid_kt,             3);
+                ggml_metal_encoder_set_buffer  (enc, bid_k_idxs,         4);
+                ggml_metal_encoder_set_buffer  (enc, bid_rocket_scratch, 5);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (max_chunks_s2 + 511) / 512, ne12, ne03, 128, 1, 1);
 
-            need_sync = true;
+                ggml_metal_op_concurrency_reset(ctx);
+
+                auto p_sel = ggml_metal_get_rocket_pipeline(lib, "kernel_rocket_stage2_select");
+                ggml_metal_encoder_set_pipeline(enc, p_sel);
+                ggml_metal_encoder_set_bytes   (enc, &sel_args, sizeof(sel_args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_k_idxs,         1);
+                ggml_metal_encoder_set_buffer  (enc, bid_rocket_scratch, 2);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,            3);
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne12, ne03, 1, 256, 1, 1);
+
+                need_sync = true;
+            } else {
+                GGML_ASSERT(ne30 == ne11);
+
+                ggml_metal_kargs_flash_attn_ext_vec_idx args0 = {
+                    /*.ne30              =*/ ne30,
+                    /*.ne31              =*/ ne31,
+                    /*.ne32              =*/ ne32,
+                    /*.ne33              =*/ ne33,
+                    /*.nb31              =*/ nb31,
+                    /*.nb32              =*/ nb32,
+                    /*.nb33              =*/ nb33,
+                    /*.n_kv_max          =*/ n_kv_max_sparse,
+                    /*.n_kv_max_padded   =*/ n_kv_max_padded,
+                };
+
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline0);
+                ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+
+                int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+                nth = std::max(32, (nth/32)*32);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+
+                need_sync = true;
+            }
         }
 
         if (has_kvpad) {
@@ -3967,6 +4221,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                         nsg *= 2;
                     }
                 }
+            } else if (use_rocket_sparse && n_kv_max_padded <= 1024) {
+                // RocketKV sparse decode: single-pass fa_vec (skips fa_vec_reduce & wasted split-K WGs)
+                nwg = 1;
+                nsg = 1;
+                while (2*nwg*nsg*ncpsg <= n_kv_max_padded && nsg < 4) {
+                    nsg *= 2;
+                }
             } else {
                 // small sparse batch
                 nwg = 32;
@@ -4026,6 +4287,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.n_kv_max_padded =*/ n_kv_max_padded,
+            /*.rocket_sparse   =*/ use_rocket_sparse ? 1 : 0,
         };
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20);

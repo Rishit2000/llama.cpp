@@ -363,6 +363,11 @@ public:
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
 
+    int32_t rocket_q_obs_src_off = -1;
+    int32_t rocket_q_obs_dst_off = -1;
+    int32_t rocket_q_obs_len     = 0;
+    bool    rocket_stage2        = false;
+
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
     //       llm_graph_params from a previous batch, causing stack-use-after-return
@@ -1246,7 +1251,12 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * rocket_kt = nullptr,
+            ggml_tensor * rocket_k_idxs = nullptr,
+                int32_t   rocket_topk = 0,
+                int32_t   rocket_chunk_size = 1,
+                int32_t   rocket_r_dim = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

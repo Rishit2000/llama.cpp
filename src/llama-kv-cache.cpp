@@ -390,6 +390,10 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    rocket.prefill_active = false;
+    rocket.stage2_active  = false;
+    rocket.kept_tokens    = 0;
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -460,6 +464,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+
+        if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+            rocket.prefill_active = false;
+            rocket.stage2_active  = false;
+            rocket.kept_tokens    = 0;
         }
     }
 
@@ -2953,4 +2963,285 @@ void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+// =============================================================================
+// RocketKV Native KV Cache & Stage 1 / Stage 2 Management
+// =============================================================================
+
+void llama_kv_cache::rocket_configure(const llama_rocket_config & cfg, int32_t prompt_tokens) {
+    if (!cfg.enabled || cfg.token_budget <= 0 || prompt_tokens <= 0 || layers.empty()) {
+        rocket.enabled        = false;
+        rocket.prefill_active = false;
+        rocket.stage2_active  = false;
+        rocket.kept_tokens    = prompt_tokens;
+        return;
+    }
+
+    const int32_t head_dim = (int32_t) hparams.n_embd_head_k(layers[0].il);
+    const int32_t win_sz   = std::max<int32_t>(1, cfg.window_size);
+    const int32_t kern_sz  = std::max<int32_t>(1, cfg.kernel_size);
+    const int32_t max_gen  = std::max<int32_t>(1, cfg.max_new_tokens);
+    const int32_t eff_bud  = std::min<int32_t>(prompt_tokens, cfg.token_budget);
+
+    const float cr_initial = std::max(1.0f, (float)prompt_tokens / (float)eff_bud);
+    const float alpha      = std::min(0.2f + std::log2(cr_initial) * 0.06f, 0.8f);
+
+    int32_t cap_budget = (int32_t) std::floor((float)prompt_tokens / std::pow(cr_initial, alpha));
+    cap_budget = std::max<int32_t>(cap_budget, std::min<int32_t>(2 * max_gen, prompt_tokens));
+
+    int32_t p_budget = prompt_tokens;
+    int32_t topk     = prompt_tokens + max_gen;
+    float   cr_s2    = 1.0f;
+    int32_t c_size   = 1;
+    int32_t r        = head_dim;
+
+    if (prompt_tokens > cfg.token_budget) {
+        p_budget = std::max<int32_t>(win_sz, std::min<int32_t>(prompt_tokens - max_gen, cap_budget - max_gen));
+        topk     = std::min<int32_t>((int32_t)std::round((float)eff_bud / 2.0f), cap_budget);
+        cr_s2    = std::max(1.0f, (float)cap_budget / (float)eff_bud);
+        c_size   = std::max<int32_t>(1, std::min<int32_t>((int32_t)std::floor(cr_s2), (int32_t)std::ceil(std::sqrt(cr_s2))));
+        r        = std::min<int32_t>(head_dim, std::max<int32_t>(1, (int32_t)std::round((float)head_dim * (float)c_size / cr_s2)));
+    }
+
+    const int32_t obs_w          = std::min<int32_t>(win_sz, prompt_tokens);
+    const int32_t max_kv_after   = p_budget + max_gen + 64;
+    const int32_t cur_max_chunks = GGML_PAD((max_kv_after + c_size - 1) / c_size, 32);
+
+    if (obs_w > rocket.alloc_obs_w || cur_max_chunks > rocket.alloc_max_chunks || rocket.q_obs_layers.size() != layers.size()) {
+        const int32_t new_obs_w  = std::max<int32_t>(rocket.alloc_obs_w, std::max<int32_t>(obs_w, 64));
+        const int32_t new_chunks = std::max<int32_t>(rocket.alloc_max_chunks, std::max<int32_t>(cur_max_chunks, 256));
+
+        rocket.ctxs_bufs.clear();
+        rocket.q_obs_layers.assign(layers.size(), nullptr);
+        rocket.kt_layers.assign(layers.size(), nullptr);
+
+        struct rocket_buft_cmp {
+            bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+                return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+            }
+        };
+        std::map<ggml_backend_buffer_type_t, ggml_context_ptr, rocket_buft_cmp> r_ctx_map;
+        auto get_rctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = r_ctx_map.find(buft);
+            if (it == r_ctx_map.end()) {
+                ggml_init_params ip = {
+                    /*.mem_size   =*/ size_t(4u * layers.size() * ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * c = ggml_init(ip);
+                r_ctx_map.emplace(buft, c);
+                return c;
+            }
+            return it->second.get();
+        };
+
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(layers[ikv].k->buffer);
+            ggml_context * rctx = get_rctx(buft);
+
+            const int64_t dk        = hparams.n_embd_head_k(il);
+            const int64_t n_head    = hparams.n_head(il);
+            const int64_t n_head_kv = hparams.n_head_kv(il);
+
+            rocket.q_obs_layers[ikv] = ggml_new_tensor_3d(rctx, GGML_TYPE_F32, dk, n_head, new_obs_w);
+            ggml_format_name(rocket.q_obs_layers[ikv], "rocket_q_obs_l%u", il);
+
+            rocket.kt_layers[ikv] = ggml_new_tensor_3d(rctx, GGML_TYPE_F16, new_chunks, 2 * dk, n_head_kv);
+            ggml_format_name(rocket.kt_layers[ikv], "rocket_kt_l%u", il);
+        }
+
+        for (auto & [buft, rctx] : r_ctx_map) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(rctx.get(), buft);
+            ggml_backend_buffer_clear(buf, 0);
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_ANY);
+            rocket.ctxs_bufs.emplace_back(std::move(rctx), ggml_backend_buffer_ptr(buf));
+        }
+
+        rocket.alloc_obs_w      = new_obs_w;
+        rocket.alloc_max_chunks = new_chunks;
+    }
+
+    rocket.enabled           = true;
+    rocket.prefill_active    = true;
+    rocket.stage2_active     = false;
+    rocket.enable_stage2     = cfg.enable_stage2;
+    rocket.n_prompt_tokens   = prompt_tokens;
+    rocket.token_budget      = cfg.token_budget;
+    rocket.max_new_tokens    = max_gen;
+    rocket.window_size       = win_sz;
+    rocket.kernel_size       = kern_sz;
+    rocket.capacity_budget   = cap_budget;
+    rocket.prompt_budget     = p_budget;
+    rocket.topk_decode       = topk;
+    rocket.chunk_size        = c_size;
+    rocket.r_dim             = r;
+    rocket.cur_max_chunks    = cur_max_chunks;
+    rocket.kept_tokens       = prompt_tokens;
+    rocket.compression_ratio = cr_s2;
+}
+
+void llama_kv_cache::rocket_get_q_obs_slice(const llama_ubatch & ubatch, int32_t & src_off, int32_t & dst_off, int32_t & len) const {
+    src_off = -1;
+    dst_off = -1;
+    len     = 0;
+    if (!rocket_is_prefill() || !ubatch.pos || ubatch.n_tokens == 0) {
+        return;
+    }
+
+    const int32_t obs_w     = std::min<int32_t>(rocket.window_size, rocket.n_prompt_tokens);
+    const int32_t obs_start = rocket.n_prompt_tokens - obs_w;
+    const int32_t ub_p0     = ubatch.pos[0];
+    const int32_t ub_p1     = ub_p0 + (int32_t) ubatch.n_tokens;
+
+    const int32_t ov_start  = std::max<int32_t>(ub_p0, obs_start);
+    const int32_t ov_end    = std::min<int32_t>(ub_p1, rocket.n_prompt_tokens);
+    if (ov_end > ov_start) {
+        src_off = ov_start - ub_p0;
+        dst_off = ov_start - obs_start;
+        len     = ov_end   - ov_start;
+    }
+}
+
+ggml_tensor * llama_kv_cache::rocket_get_q_obs(int32_t il) const {
+    auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || (size_t)it->second >= rocket.q_obs_layers.size()) {
+        return nullptr;
+    }
+    return rocket.q_obs_layers[it->second];
+}
+
+ggml_tensor * llama_kv_cache::rocket_get_kt(ggml_context * ctx, int32_t il) const {
+    auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || (size_t)it->second >= rocket.kt_layers.size()) {
+        return nullptr;
+    }
+    ggml_tensor * kt_raw = rocket.kt_layers[it->second];
+    if (!kt_raw) {
+        return nullptr;
+    }
+    const int64_t dk        = hparams.n_embd_head_k(il);
+    const int64_t n_head_kv = hparams.n_head_kv(il);
+    const int64_t kt_rows   = (rocket.chunk_size >= 2) ? (2 * dk) : dk;
+    const int64_t m_chunks  = rocket.cur_max_chunks;
+    const size_t  nb1       = (size_t) m_chunks * sizeof(ggml_fp16_t);
+    const size_t  nb2       = nb1 * (size_t) kt_rows;
+    return ggml_view_3d(ctx, kt_raw, m_chunks, kt_rows, n_head_kv, nb1, nb2, 0);
+}
+
+int32_t llama_kv_cache::rocket_compress_prefill(ggml_backend_t backend) {
+    if (!rocket.enabled || !rocket.prefill_active || layers.empty() || !backend) {
+        return rocket.kept_tokens;
+    }
+
+    GGML_ASSERT(!v_trans && "RocketKV requires FlashAttention (non-transposed V cache)");
+
+    const int32_t n_tok      = rocket.n_prompt_tokens;
+    const int32_t obs_w      = std::min<int32_t>(rocket.window_size, n_tok);
+    const int32_t final_kept = std::min<int32_t>(n_tok, std::max<int32_t>(obs_w, rocket.prompt_budget));
+
+    const size_t max_nodes = 8 * layers.size() + 32;
+    ggml_init_params ip = {
+        /*.mem_size   =*/ max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr gctx(ggml_init(ip));
+    ggml_cgraph * gf = ggml_new_graph_custom(gctx.get(), max_nodes, false);
+
+    ggml_tensor * prev_node = nullptr;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const uint32_t il = layers[ikv].il;
+        const int64_t dk        = hparams.n_embd_head_k(il);
+        const int64_t dv        = hparams.n_embd_head_v(il);
+        const int64_t n_head    = hparams.n_head(il);
+        const int64_t n_head_kv = hparams.n_head_kv(il);
+        const float   kq_scale  = hparams.f_attention_scale == 0.0f ? 1.0f / std::sqrt((float)dk) : hparams.f_attention_scale;
+
+        ggml_tensor * q_raw = rocket.q_obs_layers[ikv];
+        ggml_tensor * q_view = ggml_view_4d(
+            gctx.get(), q_raw,
+            dk, obs_w, n_head, 1,
+            q_raw->nb[2], q_raw->nb[1], q_raw->nb[2] * obs_w, 0);
+
+        const size_t hr_k = ggml_row_size(layers[ikv].k->type, dk);
+        const size_t hr_v = ggml_row_size(layers[ikv].v->type, dv);
+
+        ggml_tensor * k_view = ggml_view_4d(
+            gctx.get(), layers[ikv].k,
+            dk, n_tok, n_head_kv, 1,
+            layers[ikv].k->nb[1], hr_k, layers[ikv].k->nb[2], 0);
+
+        ggml_tensor * v_view = ggml_view_4d(
+            gctx.get(), layers[ikv].v,
+            dv, n_tok, n_head_kv, 1,
+            layers[ikv].v->nb[1], hr_v, layers[ikv].v->nb[2], 0);
+
+        ggml_tensor * kt_view = rocket_get_kt(gctx.get(), (int32_t)il);
+
+        ggml_tensor * node = ggml_rocket_stage1_compress(
+            gctx.get(), q_view, k_view, v_view, kt_view,
+            rocket.prompt_budget, obs_w, rocket.kernel_size, rocket.chunk_size, kq_scale);
+        node->src[4] = prev_node; // sequential dependency so ggml_gallocr ping-pongs 2 scratch buffers
+        prev_node    = node;
+
+        ggml_build_forward_expand(gf, node);
+    }
+
+    if (!rocket.stage1_galloc) {
+        rocket.stage1_galloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+    }
+    GGML_ASSERT(ggml_gallocr_alloc_graph(rocket.stage1_galloc.get(), gf));
+    const ggml_status st = ggml_backend_graph_compute(backend, gf);
+    GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+
+    // Compact cell metadata to [0 .. final_kept - 1] while preserving the true sequence positions
+    // of the trailing observation window [n_tok - obs_w .. n_tok - 1] so seq_pos_max(0) == n_tok - 1.
+    auto & cells = v_cells[0];
+    if (final_kept < n_tok) {
+        std::vector<llama_kv_cell_ext> tail_ext(obs_w);
+        for (int32_t w = 0; w < obs_w; ++w) {
+            const uint32_t orig_idx = (uint32_t)(n_tok - obs_w + w);
+            if (!cells.is_empty(orig_idx)) {
+                tail_ext[w] = cells.ext_get(orig_idx);
+            }
+        }
+        for (uint32_t i = (uint32_t)final_kept; i < cells.size(); ++i) {
+            if (!cells.is_empty(i)) {
+                cells.rm(i);
+            }
+        }
+        for (int32_t w = 0; w < obs_w; ++w) {
+            const uint32_t c_idx = (uint32_t)(final_kept - obs_w + w);
+            const llama_pos t_pos = (llama_pos)(n_tok - obs_w + w);
+            if (!cells.is_empty(c_idx)) {
+                cells.rm(c_idx);
+            }
+            cells.pos_set(c_idx, t_pos);
+            cells.ext_set(c_idx, tail_ext[w]);
+            cells.seq_add(c_idx, 0);
+        }
+    }
+    v_heads[0] = (uint32_t)final_kept;
+
+    rocket.prefill_active = false;
+    rocket.stage2_active  = rocket.enable_stage2;
+    rocket.kept_tokens    = final_kept;
+
+    return final_kept;
+}
+
+llama_rocket_state_info llama_kv_cache::rocket_get_state() const {
+    llama_rocket_state_info info{};
+    info.capacity_budget   = rocket.capacity_budget;
+    info.prompt_budget     = rocket.prompt_budget;
+    info.topk_decode       = rocket.topk_decode;
+    info.chunk_size        = rocket.chunk_size;
+    info.r_dim             = rocket.r_dim;
+    info.kept_tokens       = rocket.kept_tokens;
+    info.compression_ratio = rocket.compression_ratio;
+    return info;
 }

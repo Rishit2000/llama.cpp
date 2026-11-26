@@ -2512,6 +2512,31 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // RocketKV Stage 2: attach transposed chunk min/max key summary `kt` and decode slot `k_idxs`
+    // for fused in-graph dynamic top-k sparse attention on Metal.
+    GGML_API void ggml_flash_attn_ext_set_rocket_stage2(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kt,
+            struct ggml_tensor * k_idxs,
+            int32_t              topk,
+            int32_t              chunk_size,
+            int32_t              r_dim);
+
+    // RocketKV Stage 1: score prompt prefix tokens using observation-window queries `q_obs`,
+    // apply 1D max-pooling, compact `k` and `v` in-place to `prompt_budget` per (layer, h_kv),
+    // and initialize the Stage 2 transposed [k_min, k_max] summary `kt`.
+    GGML_API struct ggml_tensor * ggml_rocket_stage1_compress(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q_obs,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * kt,
+            int32_t               prompt_budget,
+            int32_t               window_size,
+            int32_t               kernel_size,
+            int32_t               chunk_size,
+            float                 scale);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

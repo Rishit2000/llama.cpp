@@ -481,7 +481,56 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  rocket_sparse;
 } ggml_metal_kargs_flash_attn_ext_vec;
+
+enum ggml_metal_rocket_kv_type {
+    GGML_METAL_ROCKET_KV_F16  = 0,
+    GGML_METAL_ROCKET_KV_F32  = 1,
+    GGML_METAL_ROCKET_KV_Q8_0 = 2,
+    GGML_METAL_ROCKET_KV_Q4_0 = 3,
+    GGML_METAL_ROCKET_KV_BF16 = 4,
+};
+
+typedef struct {
+    int32_t  dk;
+    int32_t  dv;
+    int32_t  obs_w;
+    int32_t  n_tokens;
+    int32_t  n_head;
+    int32_t  n_head_kv;
+    int32_t  prompt_budget;
+    int32_t  kernel_size;
+    int32_t  chunk_size;
+    int32_t  max_chunks;
+    int32_t  kv_type;
+    float    scale;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t head_row_bytes_k;
+    uint64_t head_row_bytes_v;
+} ggml_metal_kargs_rocket_stage1;
+
+typedef struct {
+    int32_t  dk;
+    int32_t  n_head;
+    int32_t  n_head_kv;
+    int32_t  chunk_size;
+    int32_t  max_chunks;
+    int32_t  r_dim;
+    int32_t  topk;
+    int32_t  n_kv_max_padded;
+    int32_t  kv_type;
+    int32_t  pad0;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+} ggml_metal_kargs_rocket_stage2_select;
 
 typedef struct {
     int32_t  ne30;

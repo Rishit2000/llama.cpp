@@ -4680,3 +4680,59 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
+
+void llama_context::rocket_configure(const llama_rocket_config & cfg, int32_t prompt_tokens) {
+    if (memory) {
+        memory->rocket_configure(cfg, prompt_tokens);
+    }
+    gf_res_prev_active = nullptr;
+}
+
+int32_t llama_context::rocket_compress_prefill() {
+    if (!memory) {
+        return 0;
+    }
+    synchronize();
+
+    ggml_backend_t gpu_backend = nullptr;
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        const auto dev_type = ggml_backend_dev_type(dev);
+        if (dev && (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            gpu_backend = b.get();
+            break;
+        }
+    }
+
+    if (!gpu_backend && !backends.empty()) {
+        gpu_backend = backends[0].get();
+    }
+
+    const int32_t kept = memory->rocket_compress_prefill(gpu_backend);
+    gf_res_prev_active = nullptr;
+    return kept;
+}
+
+llama_rocket_state_info llama_context::rocket_get_state() const {
+    if (!memory) {
+        return {};
+    }
+    return memory->rocket_get_state();
+}
+
+void llama_rocket_configure(
+        struct llama_context * ctx,
+        struct llama_rocket_config cfg,
+        int32_t prompt_tokens) {
+    if (ctx) {
+        ctx->rocket_configure(cfg, prompt_tokens);
+    }
+}
+
+int32_t llama_rocket_compress_prefill(struct llama_context * ctx) {
+    return ctx ? ctx->rocket_compress_prefill() : 0;
+}
+
+struct llama_rocket_state_info llama_rocket_get_state(const struct llama_context * ctx) {
+    return ctx ? ctx->rocket_get_state() : llama_rocket_state_info{};
+}

@@ -5593,6 +5593,72 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_rocket_stage2(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kt,
+        struct ggml_tensor * k_idxs,
+        int32_t              topk,
+        int32_t              chunk_size,
+        int32_t              r_dim) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    if (!kt || !k_idxs || topk <= 0) {
+        ggml_set_op_params_i32(a, 5, 0);
+        a->src[5] = NULL;
+        a->src[6] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(kt->type == GGML_TYPE_F16);
+    GGML_ASSERT(k_idxs->type == GGML_TYPE_I64);
+    GGML_ASSERT(chunk_size >= 1);
+    GGML_ASSERT(r_dim >= 1);
+
+    a->src[5] = kt;
+    a->src[6] = k_idxs;
+
+    ggml_set_op_params_i32(a, 5, topk);
+    ggml_set_op_params_i32(a, 6, chunk_size);
+    ggml_set_op_params_i32(a, 7, r_dim);
+}
+
+struct ggml_tensor * ggml_rocket_stage1_compress(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q_obs,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * kt,
+        int32_t               prompt_budget,
+        int32_t               window_size,
+        int32_t               kernel_size,
+        int32_t               chunk_size,
+        float                 scale) {
+    GGML_ASSERT(q_obs && k && v && kt);
+    GGML_ASSERT(q_obs->type == GGML_TYPE_F32);
+    GGML_ASSERT(kt->type == GGML_TYPE_F16);
+    GGML_ASSERT(k->type == v->type);
+
+    int64_t ne[4] = { 1, 1, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    float params[] = { scale, 0.0f, 0.0f };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 5, -1); // Stage 1 mode
+    ggml_set_op_params_i32(result, 6, chunk_size);
+    ggml_set_op_params_i32(result, 7, prompt_budget);
+    ggml_set_op_params_i32(result, 8, window_size);
+    ggml_set_op_params_i32(result, 9, kernel_size);
+
+    result->op     = GGML_OP_FLASH_ATTN_EXT;
+    result->src[0] = q_obs;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = NULL;
+    result->src[4] = NULL;
+    result->src[5] = kt;
+
+    return result;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

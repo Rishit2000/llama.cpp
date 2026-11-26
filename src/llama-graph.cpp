@@ -558,6 +558,17 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
 
+    int32_t cur_src_off = -1;
+    int32_t cur_dst_off = -1;
+    int32_t cur_len     = 0;
+    mctx->rocket_get_q_obs_slice(params.ubatch, cur_src_off, cur_dst_off, cur_len);
+    const bool cur_stage2 = mctx->rocket_is_stage2() && (params.ubatch.n_tokens == 1);
+
+    res &= (rocket_q_obs_src_off == cur_src_off) &&
+           (rocket_q_obs_dst_off == cur_dst_off) &&
+           (rocket_q_obs_len     == cur_len)     &&
+           (rocket_stage2        == cur_stage2);
+
     return res;
 }
 
@@ -2863,7 +2874,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * rocket_kt,
+         ggml_tensor * rocket_k_idxs,
+             int32_t   rocket_topk,
+             int32_t   rocket_chunk_size,
+             int32_t   rocket_r_dim) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -2904,6 +2920,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        if (rocket_kt && rocket_k_idxs && rocket_topk > 0) {
+            ggml_flash_attn_ext_set_rocket_stage2(cur, rocket_kt, rocket_k_idxs, rocket_topk, rocket_chunk_size, rocket_r_dim);
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {
@@ -3094,6 +3113,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
     inp->self_v_rot = mctx_cur->build_input_v_rot(ctx0);
 
+    mctx_cur->rocket_get_q_obs_slice(ubatch, inp->rocket_q_obs_src_off, inp->rocket_q_obs_dst_off, inp->rocket_q_obs_len);
+    inp->rocket_stage2 = mctx_cur->rocket_is_stage2() && (ubatch.n_tokens == 1);
+
     return inp;
 }
 
@@ -3158,11 +3180,44 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
+
+        if (inp->rocket_q_obs_len > 0) {
+            ggml_tensor * q_obs_dst = mctx_cur->rocket_get_q_obs(il);
+            if (q_obs_dst) {
+                ggml_tensor * q_src_view = ggml_view_3d(
+                    ctx0, q,
+                    q->ne[0], q->ne[1], inp->rocket_q_obs_len,
+                    q->nb[1], q->nb[2],
+                    (size_t)inp->rocket_q_obs_src_off * q->nb[2]);
+                ggml_tensor * q_dst_view = ggml_view_3d(
+                    ctx0, q_obs_dst,
+                    q_obs_dst->ne[0], q_obs_dst->ne[1], inp->rocket_q_obs_len,
+                    q_obs_dst->nb[1], q_obs_dst->nb[2],
+                    (size_t)inp->rocket_q_obs_dst_off * q_obs_dst->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, q_src_view, q_dst_view));
+            }
+        }
     }
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * rocket_kt     = nullptr;
+    ggml_tensor * rocket_k_idxs = nullptr;
+    int32_t       rocket_topk   = 0;
+    int32_t       rocket_c_size = 1;
+    int32_t       rocket_r_dim  = 0;
+
+    if (!cparams.training && inp->rocket_stage2) {
+        rocket_kt     = mctx_cur->rocket_get_kt(ctx0, il);
+        rocket_k_idxs = inp->get_k_idxs();
+        rocket_topk   = mctx_cur->rocket_get_topk();
+        rocket_c_size = mctx_cur->rocket_get_chunk_size();
+        rocket_r_dim  = mctx_cur->rocket_get_r_dim();
+    }
+
+    ggml_tensor * cur = build_attn_mha(
+        q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+        rocket_kt, rocket_k_idxs, rocket_topk, rocket_c_size, rocket_r_dim);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {

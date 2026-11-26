@@ -151,6 +151,19 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    void rocket_configure(const llama_rocket_config & cfg, int32_t prompt_tokens) override;
+    int32_t rocket_compress_prefill(ggml_backend_t backend) override;
+    llama_rocket_state_info rocket_get_state() const override;
+
+    bool rocket_is_prefill() const { return rocket.enabled && rocket.prefill_active; }
+    bool rocket_is_stage2()  const { return rocket.enabled && rocket.stage2_active; }
+    void rocket_get_q_obs_slice(const llama_ubatch & ubatch, int32_t & src_off, int32_t & dst_off, int32_t & len) const;
+    ggml_tensor * rocket_get_q_obs(int32_t il) const;
+    ggml_tensor * rocket_get_kt(ggml_context * ctx, int32_t il) const;
+    int32_t rocket_get_topk()       const { return rocket.topk_decode; }
+    int32_t rocket_get_chunk_size() const { return rocket.chunk_size; }
+    int32_t rocket_get_r_dim()      const { return rocket.r_dim; }
+
     //
     // llama_kv_cache specific API
     //
@@ -320,6 +333,33 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    struct rocket_cache_state {
+        bool    enabled        = false;
+        bool    prefill_active = false;
+        bool    stage2_active  = false;
+        bool    enable_stage2  = true;
+        int32_t n_prompt_tokens = 0;
+        int32_t token_budget    = 0;
+        int32_t max_new_tokens  = 32;
+        int32_t window_size     = 32;
+        int32_t kernel_size     = 63;
+        int32_t capacity_budget = 0;
+        int32_t prompt_budget   = 0;
+        int32_t topk_decode     = 0;
+        int32_t chunk_size      = 1;
+        int32_t r_dim           = 128;
+        int32_t cur_max_chunks  = 0;
+        int32_t kept_tokens     = 0;
+        float   compression_ratio = 1.0f;
+
+        int32_t alloc_obs_w      = 0;
+        int32_t alloc_max_chunks = 0;
+        std::vector<ggml_tensor *> q_obs_layers;
+        std::vector<ggml_tensor *> kt_layers;
+        std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+        ggml_gallocr_ptr stage1_galloc;
+    } rocket;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -437,6 +477,17 @@ public:
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    bool rocket_is_prefill() const { return kv->rocket_is_prefill(); }
+    bool rocket_is_stage2()  const { return kv->rocket_is_stage2(); }
+    void rocket_get_q_obs_slice(const llama_ubatch & ubatch, int32_t & src_off, int32_t & dst_off, int32_t & len) const {
+        kv->rocket_get_q_obs_slice(ubatch, src_off, dst_off, len);
+    }
+    ggml_tensor * rocket_get_q_obs(int32_t il) const { return kv->rocket_get_q_obs(il); }
+    ggml_tensor * rocket_get_kt(ggml_context * ctx, int32_t il) const { return kv->rocket_get_kt(ctx, il); }
+    int32_t rocket_get_topk()       const { return kv->rocket_get_topk(); }
+    int32_t rocket_get_chunk_size() const { return kv->rocket_get_chunk_size(); }
+    int32_t rocket_get_r_dim()      const { return kv->rocket_get_r_dim(); }
 
 private:
     llama_memory_status status;

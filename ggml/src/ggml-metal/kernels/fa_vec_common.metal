@@ -161,8 +161,15 @@ kernel void kernel_flash_attn_ext_vec(
         // the sparse path requires Q == 1 (enforced by the host)
         device const int * pidx = nullptr;
         if (FC_flash_attn_ext_vec_has_sparse) {
-            pidx = (device const int *) idx +
-                ((int64_t)(iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*args.ne31*args.n_kv_max_padded + (iq1%args.ne31)*args.n_kv_max_padded;
+            if (args.rocket_sparse != 0) {
+                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+                pidx = (device const int *) idx +
+                    ((int64_t)ikv3*args.ne_12_2 + ikv2)*args.ne01*args.n_kv_max_padded + iq1*args.n_kv_max_padded;
+            } else {
+                pidx = (device const int *) idx +
+                    ((int64_t)(iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*args.ne31*args.n_kv_max_padded + (iq1%args.ne31)*args.n_kv_max_padded;
+            }
         }
 
         float slope = 1.0f;
@@ -249,6 +256,14 @@ kernel void kernel_flash_attn_ext_vec(
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
+                    }
+                }
+            } else if (FC_flash_attn_ext_vec_has_sparse) {
+                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                    if ((iq1*Q + qq) < args.ne01 && spidx[tiisg] >= 0) {
+                        sm[qq*C + tiisg] = 0.0h;
+                    } else {
+                        sm[qq*C + tiisg] = -MAXHALF;
                     }
                 }
             } else {

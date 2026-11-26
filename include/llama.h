@@ -756,6 +756,37 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
+    // RocketKV native two-stage compression configuration
+    struct llama_rocket_config {
+        bool    enabled;
+        int32_t token_budget;
+        int32_t max_new_tokens;
+        int32_t window_size;
+        int32_t kernel_size;
+        bool    enable_stage2;
+    };
+
+    struct llama_rocket_state_info {
+        int32_t capacity_budget;
+        int32_t prompt_budget;
+        int32_t topk_decode;
+        int32_t chunk_size;
+        int32_t r_dim;
+        int32_t kept_tokens;
+        float   compression_ratio;
+    };
+
+    LLAMA_API void llama_rocket_configure(
+            struct llama_context * ctx,
+            struct llama_rocket_config cfg,
+            int32_t prompt_tokens);
+
+    LLAMA_API int32_t llama_rocket_compress_prefill(
+            struct llama_context * ctx);
+
+    LLAMA_API struct llama_rocket_state_info llama_rocket_get_state(
+            const struct llama_context * ctx);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence [TAG_LLAMA_SEQ_ID_NEG]
